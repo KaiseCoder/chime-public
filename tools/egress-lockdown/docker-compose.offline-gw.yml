@@ -1,0 +1,33 @@
+# =====================================================================
+# 纯离线网关叠加配置（方式 A：Docker internal: true 无外网路由隔离）
+#
+# 原理：
+#   chime-gateway 与 chime-runtime 之间完全通过本机目录和 Unix Socket 协同，
+#   无容器间 TCP/IP 依赖。此叠加文件将 chime-gateway 从默认出网桥移除，仅接入
+#   internal: true 的离线网段；chime-runtime 照常留在默认网络联网收发消息。
+#
+# 前置要求：
+#   - Docker Compose v2.24.4+（支持 !reset 替换基础编排的 networks 列表）
+#   - 提前创建离线网络并接入你的反向代理容器：
+#       docker network create --internal chime-gw-offline
+#       docker network connect chime-gw-offline <你的反代容器名>
+#
+# 启用方式（在 Chime 部署目录执行）：
+#   docker compose -f docker-compose.yml -f /路径/docker-compose.offline-gw.yml \
+#     up -d --no-deps --force-recreate chime-gateway
+#
+# 注意：
+#   - 启用后 chime-gateway 在内核路由层无公网出口（0 字节外连）；
+#   - 网页聊天、查看本地图片与文档、远程桌面扫码全部正常可用；
+#   - 依赖网关主动外发的功能（Web Push / 第三方推送 / 未缓存远端头像与表情回源）将自动停用。
+# =====================================================================
+
+services:
+  chime-gateway:
+    networks: !reset
+      - chime-gw-offline
+
+networks:
+  chime-gw-offline:
+    name: ${OFFLINE_PROXY_NETWORK:-chime-gw-offline}
+    external: true

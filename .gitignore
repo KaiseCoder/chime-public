@@ -1,0 +1,10 @@
+node_modules/
+target/
+Cargo.lock
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+__pycache__/
+*.pyc
+.env
