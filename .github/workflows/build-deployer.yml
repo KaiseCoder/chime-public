@@ -58,16 +58,10 @@ jobs:
         include:
           - label: windows-x64
             os: windows-latest
-            target: x86_64-pc-windows-msvc
-            args: ''
-          - label: macos-arm64
+            targets: x86_64-pc-windows-msvc
+          - label: macos
             os: macos-latest
-            target: aarch64-apple-darwin
-            args: '--target aarch64-apple-darwin'
-          - label: macos-x64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            args: '--target x86_64-apple-darwin'
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -83,7 +77,7 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -94,13 +88,31 @@ jobs:
         working-directory: deployer
         run: npm ci
 
-      - name: Build Tauri bundles
+      - name: Build Windows Tauri bundle
+        if: matrix.label == 'windows-x64'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: deployer
-          args: ${{ matrix.args }}
+
+      - name: Build macOS ARM64 Tauri bundle
+        if: matrix.label == 'macos'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: deployer
+          args: '--target aarch64-apple-darwin'
+
+      - name: Build macOS x64 Tauri bundle
+        if: matrix.label == 'macos'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: deployer
+          args: '--target x86_64-apple-darwin'
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
