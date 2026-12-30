@@ -36,6 +36,7 @@ chime-public/
 ├── CHANGELOG.md                           # 版本更新日志
 ├── THIRD_PARTY_NOTICES.md                 # 第三方开源组件与字体许可声明
 ├── LICENSE                                # MIT 许可（适用于本公开仓文档、脚本与样本）
+├── deployer/                              # Chime 一键部署助手（Tauri 2 + Svelte 5，开源透明跨平台客户端）
 ├── tools/
 │   ├── README.md                          # 自检与锁网工具使用说明
 │   ├── verify-isolation.sh                # 一键核验容器权限、端口暴露、文件权限与离线初始化配置
@@ -68,6 +69,16 @@ chime-public/
 1. **边界与客户端安全机制公开可查**：容器隔离配置、全部外发连接清单、网页端应用层加密代码与离线缓存边界均在本仓库公开，并且可以直接在浏览器开发者工具（Network 面板）中实时查看所有网页请求。
 2. **服务器侧可由你亲手验证与上锁**：使用 `tools/` 下的公开脚本，你可以独立核验自己服务器上的容器运行权限、公网安全响应头，甚至直接在系统防火墙或 Docker 网络层把 `chime-gateway` 的外网出口封掉，在网络层直接确认零异常外连。
 3. **服务端核心保持闭源交付**：后端核心服务、容器构建配方与自动化运维脚本不在公开仓提供，以控制滥用风险并保障长期维护与版本适配质量。
+
+---
+
+## 图形化一键部署助手（Windows / macOS）
+
+不想手敲 SSH 命令或配置反向代理，可以直接使用本仓库开源的 `deployer/`（基于 Tauri 2 + Rust + Svelte 5）：
+
+- 支持远程云服务器 / NAS（SSH 自动体检架构、装 Docker、补 Swap、传包部署并实时监控扫码初始化）；
+- 支持 Mac（OrbStack / Docker Desktop）与 Windows 本机部署；
+- 所有代码完全开源，SSH 密码与网页密码仅驻留内存，不写入磁盘或外部上报；详见 [deployer/README.md](deployer/README.md)。
 
 ---
 

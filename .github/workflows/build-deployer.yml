@@ -1,0 +1,156 @@
+name: Build Chime Deployer
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'deployer-v*'
+  pull_request:
+    paths:
+      - 'deployer/**'
+      - '.github/workflows/build-deployer.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test Core & Frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deployer
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: deployer/package-lock.json
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: deployer
+
+      - name: Run deployer-core tests
+        run: cargo test -p deployer-core
+
+      - name: Install frontend dependencies & check
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm run build
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.label }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            args: ''
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            args: '--target aarch64-apple-darwin'
+          - label: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            args: '--target x86_64-apple-darwin'
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: deployer/package-lock.json
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: deployer
+
+      - name: Install frontend dependencies
+        working-directory: deployer
+        run: npm ci
+
+      - name: Build Tauri bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: deployer
+          args: ${{ matrix.args }}
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: chime-deployer-${{ matrix.label }}
+          path: |
+            deployer/target/release/bundle/nsis/*.exe
+            deployer/target/*/release/bundle/nsis/*.exe
+            deployer/target/release/bundle/msi/*.msi
+            deployer/target/*/release/bundle/msi/*.msi
+            deployer/target/release/bundle/dmg/*.dmg
+            deployer/target/*/release/bundle/dmg/*.dmg
+            deployer/target/release/chime-deployer.exe
+          if-no-files-found: warn
+
+  release:
+    name: Publish GitHub Release
+    needs: build-desktop
+    if: startsWith(github.ref, 'refs/tags/deployer-v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chime-deployer-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Flatten assets and generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          find release-assets -type f -exec cp -f {} dist-release/ \;
+          cd dist-release
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist-release/* --clobber
+          else
+            gh release create "${TAG}" dist-release/* \
+              --title "Chime Deployer ${TAG}" \
+              --notes "Chime 一键部署助手（Windows / macOS 双端开源部署工具），含 Windows NSIS/MSI 安装包、绿色便携版及 macOS arm64/x64 DMG 安装包，请对照 SHA256SUMS.txt 核验完整性。"
+          fi

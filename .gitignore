@@ -1,6 +1,8 @@
 node_modules/
 target/
+dist/
 Cargo.lock
+deployer/src-tauri/gen/
 .DS_Store
 Thumbs.db
 *.log

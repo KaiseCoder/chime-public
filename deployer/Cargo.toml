@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "crates/deployer-core",
+    "src-tauri",
+]
+resolver = "2"
