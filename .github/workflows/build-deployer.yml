@@ -155,14 +155,16 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist-release/* --clobber
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist-release/* --repo "${GITHUB_REPOSITORY}" --clobber
           else
             gh release create "${TAG}" dist-release/* \
+              --repo "${GITHUB_REPOSITORY}" \
               --title "Chime Deployer ${TAG}" \
               --notes "Chime 一键部署助手（Windows / macOS 双端开源部署工具），含 Windows NSIS/MSI 安装包、绿色便携版及 macOS arm64/x64 DMG 安装包，请对照 SHA256SUMS.txt 核验完整性。"
           fi
