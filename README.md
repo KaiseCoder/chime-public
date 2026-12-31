@@ -74,11 +74,15 @@ chime-public/
 
 ## 图形化一键部署助手（Windows / macOS）
 
-不想手敲 SSH 命令或配置反向代理，可以直接使用本仓库开源的 `deployer/`（基于 Tauri 2 + Rust + Svelte 5）：
+不想手敲 SSH 命令或手动配置反向代理，可以直接下载本仓库开源的 **Chime Deployer**（基于 Tauri 2 + Rust + Svelte 5）：
 
-- 支持远程云服务器 / NAS（SSH 自动体检架构、装 Docker、补 Swap、传包部署并实时监控扫码初始化）；
-- 支持 Mac（OrbStack / Docker Desktop）与 Windows 本机部署；
-- 所有代码完全开源，SSH 密码与网页密码仅驻留内存，不写入磁盘或外部上报；详见 [deployer/README.md](deployer/README.md)。
+- **直接下载安装包**：https://github.com/KaiseCoder/chime-public/releases/tag/deployer-v1.0.0
+  - Windows 64 位：推荐绿色单文件 `chime-deployer.exe`（另有 `Chime.Deployer_1.0.0_x64-setup.exe` / `.msi` 安装版）；
+  - macOS Apple Silicon（M1–M4）：`Chime.Deployer_1.0.0_aarch64.dmg`；
+  - macOS Intel：`Chime.Deployer_1.0.0_x64.dmg`；
+- **首次打开提示**：因未采购商业代码签名证书，Windows 遇拦截点「更多信息 → 仍要运行」；macOS 拖入应用程序后若提示无法验证，可在终端执行 `xattr -cr "/Applications/Chime Deployer.app"`；
+- 支持远程云服务器 / NAS（SSH 自动体检架构、装 Docker、补 Swap、传包部署并自动完成扫码初始化），也支持本机 Mac（OrbStack / Docker Desktop）与 Windows 部署，以及一键无感升级与脱敏诊断；
+- 所有代码完全开源，SSH 密码与网页密码仅驻留内存，不写入磁盘或外部上报。完整图文步骤与选包对照见 [deployer/README.md](deployer/README.md)。
 
 ---
 
