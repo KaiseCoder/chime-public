@@ -1,6 +1,6 @@
 <script lang="ts">
   import { checkDomainReachability } from '../lib/bridge';
-  import { generateStrongPassword, validatePassword, validateUrlForMode } from '../lib/validate';
+  import { generateStrongPassword, validateLanBindIp, validatePassword, validateUrlForMode } from '../lib/validate';
   import type { DeployConfig, NetCheckResult, ProbeReport, ProxyMode } from '../lib/types';
 
   interface Props {
@@ -15,17 +15,33 @@
   let netCheck = $state<NetCheckResult | null>(null);
 
   let pwErr = $derived(config.webPassword ? validatePassword(config.webPassword) : null);
-  let urlErr = $derived(config.publicUrl ? validateUrlForMode(config.publicUrl, config.proxyMode, config.lanBindIp) : null);
+  let urlErr = $derived(
+    config.publicUrl
+      ? validateUrlForMode(config.publicUrl, config.proxyMode, config.lanBindIp, config.bindPort)
+      : null,
+  );
+  let lanErr = $derived(validateLanBindIp(config.proxyMode, config.lanBindIp));
   let portsBusy = $derived(probe.port80InUse || probe.port443InUse);
 
   function selectMode(mode: ProxyMode) {
     config.proxyMode = mode;
-    if (mode === 'lan_direct' && !config.lanBindIp && probe.lanIps.length > 0) {
-      config.lanBindIp = probe.lanIps[0];
-      if (!config.publicUrl) {
-        config.publicUrl = `http://${probe.lanIps[0]}:${config.bindPort}`;
+    if (mode === 'lan_direct') {
+      if ((!config.lanBindIp || config.lanBindIp === '127.0.0.1') && probe.lanIps.length > 0) {
+        config.lanBindIp = probe.lanIps[0];
+      }
+      if (!config.publicUrl && config.lanBindIp && config.lanBindIp !== '127.0.0.1') {
+        config.publicUrl = `http://${config.lanBindIp}:${config.bindPort}`;
+      }
+    } else if (mode === 'local_reverse_proxy' && (probe.isMacos || probe.isWindows)) {
+      if (!config.publicUrl.trim()) {
+        config.publicUrl = `http://127.0.0.1:${config.bindPort}`;
       }
     }
+  }
+
+  function applyLanIp(ip: string) {
+    config.lanBindIp = ip;
+    config.publicUrl = `http://${ip}:${config.bindPort}`;
   }
 
   function fillStrongPw() {
@@ -154,8 +170,16 @@
       <div class="field">
         <label for="lan-ip">绑定内网网卡 IPv4</label>
         <input id="lan-ip" class="input mono" bind:value={config.lanBindIp} placeholder="例如 192.168.1.50" />
+        {#if lanErr}
+          <span class="hint err-text">{lanErr}</span>
+        {/if}
         {#if probe.lanIps.length > 0}
-          <span class="hint">探测到的内网 IP：{probe.lanIps.join('、')}</span>
+          <div class="ip-chips">
+            <span class="hint">点击填入本机探测 IP：</span>
+            {#each probe.lanIps as ip}
+              <button type="button" class="ip-chip mono" onclick={() => applyLanIp(ip)}>{ip}</button>
+            {/each}
+          </div>
         {/if}
       </div>
     {/if}
@@ -238,5 +262,28 @@
     .mode-grid {
       grid-template-columns: 1fr;
     }
+  }
+
+  .ip-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .ip-chip {
+    border: 1px solid var(--border-strong);
+    background: var(--bg-muted);
+    color: var(--brand-hover);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .ip-chip:hover {
+    border-color: var(--brand);
+    background: var(--brand-soft);
   }
 </style>

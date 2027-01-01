@@ -58,7 +58,20 @@ export function validatePassword(pw: string): string | null {
   return null;
 }
 
-export function validateUrlForMode(rawUrl: string, mode: ProxyMode, lanBindIp: string): string | null {
+export function validateLanBindIp(mode: ProxyMode, lanBindIp: string): string | null {
+  if (mode !== 'lan_direct') return null;
+  if (!isPrivateIpv4(lanBindIp) || lanBindIp.trim() === '127.0.0.1') {
+    return '局域网直连需要选择或填写有效的内网 IPv4（不能是 127.0.0.1）';
+  }
+  return null;
+}
+
+export function validateUrlForMode(
+  rawUrl: string,
+  mode: ProxyMode,
+  _lanBindIp = '',
+  bindPort = 6088,
+): string | null {
   const normalized = normalizePublicUrl(rawUrl);
   if (!normalized) return '请填写访问地址（域名或内网地址）';
   if (/\s/.test(normalized)) return '访问地址不能包含空格';
@@ -75,8 +88,9 @@ export function validateUrlForMode(rawUrl: string, mode: ProxyMode, lanBindIp: s
     }
   }
   if (mode === 'lan_direct') {
-    if (!isPrivateIpv4(lanBindIp) || lanBindIp.trim() === '127.0.0.1') {
-      return '局域网直连需要选择或填写有效的内网 IPv4';
+    const authority = normalized.replace(/^https?:\/\//i, '').split('/')[0] ?? '';
+    if (bindPort !== 80 && !/:\d+$/.test(authority)) {
+      return `局域网直连请带上端口，例如 http://${domain}:${bindPort}`;
     }
   }
   return null;

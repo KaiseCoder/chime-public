@@ -60,6 +60,11 @@ pub fn render_env_file(
     } else {
         config.proxy_network.trim()
     };
+    let web_bind_host = if config.proxy_mode == ProxyMode::LanDirect && !config.lan_bind_ip.trim().is_empty() {
+        config.lan_bind_ip.trim()
+    } else {
+        "127.0.0.1"
+    };
     format!(
         "# =====================================================================\n\
          # Chime 配置文件（权限 0600，请勿提交到仓库）\n\
@@ -79,6 +84,7 @@ pub fn render_env_file(
          CHIME_GATEWAY_IMAGE={gateway_image}\n\
          CHIME_CADDY_IMAGE={caddy_image}\n\
          PROXY_NETWORK={proxy_net}\n\
+         WEB_BIND_HOST={web_bind_host}\n\
          WEB_BIND_PORT={bind_port}\n\n\
          # 消息过滤与推送策略\n\
          DEFAULT_MUTE_GROUPS=true\n\
@@ -375,6 +381,9 @@ docker build --pull=false --build-arg "RUNTIME_BASE_IMAGE=$BASE_IMG" -t "$RT_IMG
 stage "config" 74 "正在写入安全配置与权限..."
 install -m 0600 "$ENV_TMP" "$TARGET_DIR/.env"
 rm -f "$ENV_TMP"
+if [ -n "$GW_IMG" ]; then
+  sed -i "s|^CHIME_GATEWAY_IMAGE=.*|CHIME_GATEWAY_IMAGE=$GW_IMG|" "$TARGET_DIR/.env"
+fi
 install -m 0644 "$OVERRIDE_TMP" "$TARGET_DIR/docker-compose.override.yml"
 rm -f "$OVERRIDE_TMP"
 if [ "{is_auto_caddy}" = "1" ] && [ -n "$CADDY_TMP" ] && [ -f "$CADDY_TMP" ]; then

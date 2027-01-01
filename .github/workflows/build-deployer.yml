@@ -148,6 +148,11 @@ jobs:
           mkdir -p dist-release
           find release-assets -type f -exec cp -f {} dist-release/ \;
           cd dist-release
+          for f in *; do
+            if [[ "$f" == *" "* ]]; then
+              mv -f "$f" "${f// /.}"
+            fi
+          done
           ls -lh
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt

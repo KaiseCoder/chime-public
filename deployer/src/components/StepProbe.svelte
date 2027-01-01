@@ -74,6 +74,12 @@
   </div>
 </div>
 
+{#if (probe.isMacos || probe.isWindows) && (!probe.dockerRunning || !probe.composeV2)}
+  <div class="alert alert-err">
+    <strong>本机 Docker 未就绪：</strong>请先启动 {probe.isMacos ? 'OrbStack / Docker Desktop' : 'Docker Desktop'} 并等待引擎运行完成，然后点击下方「重新体检」。
+  </div>
+{/if}
+
 {#if probe.sshFingerprint}
   <div class="alert alert-info">
     <strong>SSH 主机指纹：</strong><span class="mono">{probe.sshFingerprint}</span>

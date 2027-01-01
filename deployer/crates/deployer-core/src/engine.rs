@@ -14,8 +14,19 @@ use crate::validate::{
     extract_host_without_port, validate_deploy_config, validate_install_dir,
 };
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+static INIT_POLL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct PollGuard;
+
+impl Drop for PollGuard {
+    fn drop(&mut self) {
+        INIT_POLL_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -264,6 +275,18 @@ pub async fn poll_init_once(
     install_dir: &str,
     attempts: u32,
 ) -> Result<InitWatchStatus, EngineError> {
+    if INIT_POLL_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return Ok(InitWatchStatus {
+            ready: false,
+            attempts,
+            message: "正在检测初始化状态，请稍候...".into(),
+        });
+    }
+    let _guard = PollGuard;
+
     match target.kind {
         TargetKind::LocalDocker => {
             let mut st = poll_local_init_once(install_dir)
@@ -279,14 +302,19 @@ pub async fn poll_init_once(
                 .ssh
                 .as_ref()
                 .ok_or_else(|| EngineError::Validation("缺少 SSH 连接信息".into()))?;
-            let client = SshClient::connect(ssh_cfg)
+            let fut = async {
+                let client = SshClient::connect(ssh_cfg)
+                    .await
+                    .map_err(|e| EngineError::Ssh(e.to_string()))?;
+                let script = build_remote_init_check_script(&dir);
+                client
+                    .exec_capture(&format!("bash -s <<'__CHIME_INIT__'\n{script}\n__CHIME_INIT__"))
+                    .await
+                    .map_err(|e| EngineError::Ssh(e.to_string()))
+            };
+            let (code, stdout, _) = tokio::time::timeout(Duration::from_secs(45), fut)
                 .await
-                .map_err(|e| EngineError::Ssh(e.to_string()))?;
-            let script = build_remote_init_check_script(&dir);
-            let (code, stdout, _) = client
-                .exec_capture(&format!("bash -s <<'__CHIME_INIT__'\n{script}\n__CHIME_INIT__"))
-                .await
-                .map_err(|e| EngineError::Ssh(e.to_string()))?;
+                .map_err(|_| EngineError::Ssh("远程初始化检测超时（45 秒），稍后将自动重试".into()))??;
             if code == 0 {
                 Ok(InitWatchStatus {
                     ready: true,

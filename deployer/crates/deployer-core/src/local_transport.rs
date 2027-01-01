@@ -1,16 +1,25 @@
-use crate::inspect::inspect_bundle;
+use crate::engine::redact_sensitive_line;
 use crate::model::{DeployConfig, DeployResult, DoctorReport, InitWatchStatus, ProbeReport, ProxyMode};
 use crate::scripts::{
     generate_cookie_secret_hex, render_caddyfile, render_env_file, render_override_yml,
 };
-use crate::validate::{extract_host_without_port, validate_deploy_config};
+use crate::validate::{extract_host_without_port, is_private_ipv4, validate_deploy_config};
 use flate2::read::GzDecoder;
+use rand::RngCore;
 use std::fs::File;
 use std::io::BufReader;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 use tar::Archive;
 use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, BufReader as AsyncBufReader};
 use tokio::process::Command;
+use tokio::sync::mpsc;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Error)]
 pub enum LocalError {
@@ -47,27 +56,204 @@ pub fn default_local_install_dir() -> PathBuf {
     }
 }
 
+fn apply_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 fn docker_cmd() -> Command {
     let mut cmd = Command::new("docker");
     cmd.env("PATH", build_local_path_env());
+    apply_no_window(&mut cmd);
     cmd
 }
 
-async fn run_capture(program: &str, args: &[&str], cwd: Option<&Path>) -> (bool, String, String) {
+async fn run_capture_timeout(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout_secs: u64,
+) -> (bool, String, String) {
     let mut cmd = Command::new(program);
     cmd.env("PATH", build_local_path_env());
+    apply_no_window(&mut cmd);
+    cmd.kill_on_drop(true);
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    match cmd.output().await {
-        Ok(out) => (
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
+        Ok(Ok(out)) => (
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).to_string(),
             String::from_utf8_lossy(&out.stderr).to_string(),
         ),
-        Err(e) => (false, String::new(), e.to_string()),
+        Ok(Err(e)) => (false, String::new(), e.to_string()),
+        Err(_) => (false, String::new(), format!("命令执行超时（{timeout_secs} 秒）")),
     }
+}
+
+async fn run_streaming<L>(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    on_log: &mut L,
+) -> (bool, String)
+where
+    L: FnMut(&str, &str),
+{
+    let mut cmd = Command::new(program);
+    cmd.env("PATH", build_local_path_env());
+    apply_no_window(&mut cmd);
+    cmd.kill_on_drop(true);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (false, e.to_string()),
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<(&'static str, String)>();
+
+    if let Some(stdout) = child.stdout.take() {
+        let tx_out = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = AsyncBufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx_out.send(("stdout", line)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let tx_err = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = AsyncBufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx_err.send(("stderr", line)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
+
+    let mut tail_err: Vec<String> = Vec::new();
+    while let Some((stream, line)) = rx.recv().await {
+        let clean = redact_sensitive_line(&line);
+        if stream == "stderr" && !clean.trim().is_empty() {
+            if tail_err.len() >= 15 {
+                tail_err.remove(0);
+            }
+            tail_err.push(clean.clone());
+        }
+        on_log(stream, &clean);
+    }
+
+    match child.wait().await {
+        Ok(st) => (st.success(), tail_err.join("\n")),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+fn detect_local_lan_ips() -> Vec<String> {
+    let mut ips = Vec::new();
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("223.5.5.5:53").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                let ip = addr.ip().to_string();
+                if is_private_ipv4(&ip) && ip != "127.0.0.1" {
+                    ips.push(ip);
+                }
+            }
+        }
+    }
+    ips
+}
+
+fn ensure_local_machine_id(target_dir: &Path) -> Result<(), LocalError> {
+    let mid_path = target_dir.join(".machine-id");
+    let has_content = std::fs::metadata(&mid_path)
+        .map(|m| m.is_file() && m.len() >= 16)
+        .unwrap_or(false);
+    if !has_content {
+        let mut bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        std::fs::write(&mid_path, format!("{}\n", hex::encode(bytes)))?;
+    }
+    Ok(())
+}
+
+pub fn generate_windows_local_compose(base_compose_yml: &str) -> String {
+    let mut out = base_compose_yml
+        .replace("./data/runtime:", "chime-runtime-data:")
+        .replace("./data/app:", "chime-app-data:")
+        .replace("/etc/machine-id:", "./.machine-id:");
+
+    if let Some(pos) = out.rfind("\nvolumes:") {
+        let insert_at = pos + "\nvolumes:".len();
+        let volumes_tail = &out[insert_at..];
+        let mut to_insert = String::new();
+        if !volumes_tail.contains("chime-runtime-data:") {
+            to_insert.push_str("\n  chime-runtime-data:");
+        }
+        if !volumes_tail.contains("chime-app-data:") {
+            to_insert.push_str("\n  chime-app-data:");
+        }
+        if !to_insert.is_empty() {
+            out.insert_str(insert_at, &to_insert);
+        }
+    } else {
+        out.push_str("\nvolumes:\n  chime-runtime-data:\n  chime-app-data:\n");
+    }
+    out
+}
+
+pub fn select_local_compose_file(dir: &Path) -> &'static str {
+    if cfg!(target_os = "macos") && dir.join("docker-compose.mac.yml").is_file() {
+        "docker-compose.mac.yml"
+    } else if cfg!(target_os = "windows") && dir.join("docker-compose.local.yml").is_file() {
+        "docker-compose.local.yml"
+    } else {
+        "docker-compose.yml"
+    }
+}
+
+fn resolve_unpacked_target_dir(install_base: &Path) -> Result<PathBuf, LocalError> {
+    if install_base.join("gateway-image.txt").is_file() {
+        return Ok(install_base.to_path_buf());
+    }
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(install_base) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join("gateway-image.txt").is_file() {
+                let mtime = p
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                candidates.push((mtime, p));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, p)| p)
+        .ok_or_else(|| LocalError::Invalid("解压后未找到 Chime 部署目录（缺少 gateway-image.txt）".into()))
 }
 
 pub async fn probe_local(install_dir_hint: &str) -> Result<ProbeReport, LocalError> {
@@ -83,20 +269,21 @@ pub async fn probe_local(install_dir_hint: &str) -> Result<ProbeReport, LocalErr
         "Linux (本机)".to_string()
     };
 
-    let (docker_installed, _, _) = run_capture("docker", &["--version"], None).await;
+    let (docker_installed, _, _) = run_capture_timeout("docker", &["--version"], None, 8).await;
     let (docker_running, _, _) = if docker_installed {
-        run_capture("docker", &["info"], None).await
+        run_capture_timeout("docker", &["info"], None, 10).await
     } else {
         (false, String::new(), String::new())
     };
     let (compose_v2, _, _) = if docker_installed {
-        run_capture("docker", &["compose", "version"], None).await
+        run_capture_timeout("docker", &["compose", "version"], None, 8).await
     } else {
         (false, String::new(), String::new())
     };
 
     let docker_networks = if docker_running {
-        let (ok, out, _) = run_capture("docker", &["network", "ls", "--format", "{{.Name}}"], None).await;
+        let (ok, out, _) =
+            run_capture_timeout("docker", &["network", "ls", "--format", "{{.Name}}"], None, 8).await;
         if ok {
             out.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
         } else {
@@ -105,6 +292,9 @@ pub async fn probe_local(install_dir_hint: &str) -> Result<ProbeReport, LocalErr
     } else {
         Vec::new()
     };
+
+    let lan_ips = detect_local_lan_ips();
+    let port_6088_in_use = TcpListener::bind(("127.0.0.1", 6088)).is_err();
 
     let base_dir = if install_dir_hint.trim().is_empty() || install_dir_hint.trim() == "/opt/chime" {
         default_local_install_dir()
@@ -135,10 +325,10 @@ pub async fn probe_local(install_dir_hint: &str) -> Result<ProbeReport, LocalErr
         compose_v2,
         port_80_in_use: false,
         port_443_in_use: false,
-        port_6088_in_use: false,
+        port_6088_in_use,
         is_root: false,
         has_sudo: false,
-        lan_ips: Vec::new(),
+        lan_ips,
         docker_networks,
         existing_install_dirs,
         ssh_fingerprint: None,
@@ -155,9 +345,14 @@ where
     L: FnMut(&str, &str) + Send,
 {
     let normalized_url = validate_deploy_config(config).map_err(|e| LocalError::Invalid(e.to_string()))?;
-    let bundle_path = Path::new(&config.bundle_path);
-    let deb_path = Path::new(&config.deb_path);
-    let bundle_info = inspect_bundle(bundle_path).map_err(|e| LocalError::Invalid(e.to_string()))?;
+    let bundle_path = PathBuf::from(&config.bundle_path);
+    let deb_path = PathBuf::from(&config.deb_path);
+    if !bundle_path.is_file() {
+        return Err(LocalError::Invalid("部署包文件不存在".into()));
+    }
+    if !deb_path.is_file() {
+        return Err(LocalError::Invalid("客户端 .deb 安装包不存在".into()));
+    }
 
     let install_base = if config.target.install_dir.trim().is_empty() || config.target.install_dir.trim() == "/opt/chime" {
         default_local_install_dir()
@@ -169,22 +364,21 @@ where
     on_progress("extract", 20, "正在解压离线部署包...");
     on_log("stdout", &format!("目标目录：{}", install_base.display()));
 
-    let top_dir_name = format!("Chime-{}", bundle_info.version);
-    {
-        let file = File::open(bundle_path)?;
-        let gz = GzDecoder::new(BufReader::new(file));
+    let bundle_for_unpack = bundle_path.clone();
+    let base_for_unpack = install_base.clone();
+    let target_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf, LocalError> {
+        let file = File::open(&bundle_for_unpack)?;
+        let gz = GzDecoder::new(BufReader::with_capacity(1024 * 1024, file));
         let mut archive = Archive::new(gz);
-        archive.unpack(&install_base)?;
-    }
-
-    let mut target_dir = install_base.join(&top_dir_name);
-    if !target_dir.is_dir() {
-        target_dir = install_base.clone();
-    }
+        archive.unpack(&base_for_unpack)?;
+        resolve_unpacked_target_dir(&base_for_unpack)
+    })
+    .await
+    .map_err(|e| LocalError::Command(format!("解压线程异常：{e}")))??;
 
     let vendor_dir = target_dir.join("runtime/vendor");
     std::fs::create_dir_all(&vendor_dir)?;
-    std::fs::copy(deb_path, vendor_dir.join("client.deb"))?;
+    std::fs::copy(&deb_path, vendor_dir.join("client.deb"))?;
 
     let gw_img = std::fs::read_to_string(target_dir.join("gateway-image.txt"))?
         .trim()
@@ -192,43 +386,52 @@ where
     let base_img = std::fs::read_to_string(target_dir.join("runtime-base-image.txt"))?
         .trim()
         .to_string();
-    let rt_img = format!("chime-runtime:{}", bundle_info.version);
+    let ver = gw_img
+        .strip_prefix("chime-gateway:")
+        .filter(|v| !v.is_empty())
+        .unwrap_or("local");
+    let rt_img = format!("chime-runtime:{ver}");
 
     on_progress("images", 42, "正在离线导入网关与运行底座镜像...");
     for img_tar in ["images/chime-gateway.tar", "images/chime-runtime-base.tar"] {
         let tar_file = target_dir.join(img_tar);
-        let (ok, out, err) = run_capture("docker", &["load", "-i", &tar_file.to_string_lossy()], Some(&target_dir)).await;
-        if !out.trim().is_empty() {
-            on_log("stdout", out.trim());
-        }
+        let tar_arg = tar_file.to_string_lossy().to_string();
+        let (ok, err_tail) = run_streaming("docker", &["load", "-i", &tar_arg], Some(&target_dir), &mut on_log).await;
         if !ok {
-            return Err(LocalError::Command(format!("导入镜像 {img_tar} 失败：{err}")));
+            return Err(LocalError::Command(format!("导入镜像 {img_tar} 失败：{err_tail}")));
         }
     }
     if config.proxy_mode == ProxyMode::AutoCaddy && target_dir.join("images/chime-caddy.tar").is_file() {
         let tar_file = target_dir.join("images/chime-caddy.tar");
-        let (ok, _, err) = run_capture("docker", &["load", "-i", &tar_file.to_string_lossy()], Some(&target_dir)).await;
+        let tar_arg = tar_file.to_string_lossy().to_string();
+        let (ok, err_tail) = run_streaming("docker", &["load", "-i", &tar_arg], Some(&target_dir), &mut on_log).await;
         if !ok {
-            return Err(LocalError::Command(format!("导入 Caddy 镜像失败：{err}")));
+            return Err(LocalError::Command(format!("导入 Caddy 镜像失败：{err_tail}")));
         }
     }
 
     on_progress("build_runtime", 65, &format!("正在打包本地运行镜像 {rt_img}..."));
     let build_arg = format!("RUNTIME_BASE_IMAGE={base_img}");
-    let (ok, out, err) = run_capture(
+    let (ok, err_tail) = run_streaming(
         "docker",
         &["build", "--pull=false", "--build-arg", &build_arg, "-t", &rt_img, "runtime"],
         Some(&target_dir),
+        &mut on_log,
     )
     .await;
-    if !out.trim().is_empty() {
-        on_log("stdout", out.trim());
-    }
     if !ok {
-        return Err(LocalError::Command(format!("构建运行镜像失败（请核对 .deb 架构）：{err}")));
+        return Err(LocalError::Command(format!("构建运行镜像失败（请核对 .deb 架构）：{err_tail}")));
     }
 
     on_progress("config", 78, "正在写入配置文件...");
+    ensure_local_machine_id(&target_dir)?;
+
+    if cfg!(target_os = "windows") && target_dir.join("docker-compose.yml").is_file() {
+        let base_yml = std::fs::read_to_string(target_dir.join("docker-compose.yml"))?;
+        let local_yml = generate_windows_local_compose(&base_yml);
+        std::fs::write(target_dir.join("docker-compose.local.yml"), local_yml)?;
+    }
+
     let cookie_secret = generate_cookie_secret_hex();
     let env_content = render_env_file(
         config,
@@ -243,14 +446,20 @@ where
     );
     std::fs::write(target_dir.join(".env"), env_content)?;
 
-    let override_content = render_override_yml(
-        config,
-        "chime-gateway",
-        "chime-caddy",
-        "caddy:2.10.2-alpine",
-        config.bind_port,
-    );
-    std::fs::write(target_dir.join("docker-compose.override.yml"), override_content)?;
+    let compose_file = select_local_compose_file(&target_dir);
+    let skip_override = compose_file == "docker-compose.mac.yml"
+        && matches!(config.proxy_mode, ProxyMode::LocalReverseProxy | ProxyMode::LanDirect);
+
+    if !skip_override {
+        let override_content = render_override_yml(
+            config,
+            "chime-gateway",
+            "chime-caddy",
+            "caddy:2.10.2-alpine",
+            config.bind_port,
+        );
+        std::fs::write(target_dir.join("docker-compose.override.yml"), override_content)?;
+    }
 
     if config.proxy_mode == ProxyMode::AutoCaddy {
         let domain = extract_host_without_port(&normalized_url);
@@ -265,29 +474,18 @@ where
     std::fs::create_dir_all(target_dir.join("data/app/media_cache"))?;
 
     on_progress("start", 88, "正在启动本机 Docker 容器...");
-    let compose_file = if cfg!(target_os = "macos") && target_dir.join("docker-compose.mac.yml").is_file() {
-        "docker-compose.mac.yml"
-    } else {
-        "docker-compose.yml"
-    };
-    let mut cmd = docker_cmd();
-    cmd.current_dir(&target_dir);
-    cmd.args([
-        "compose",
-        "-f",
-        compose_file,
-        "-f",
-        "docker-compose.override.yml",
-        "up",
-        "-d",
-        "--remove-orphans",
-    ]);
-    let out = cmd.output().await?;
-    if !out.status.success() {
-        return Err(LocalError::Command(
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        ));
+    let mut compose_args = vec!["compose", "-f", compose_file];
+    if !skip_override {
+        compose_args.push("-f");
+        compose_args.push("docker-compose.override.yml");
     }
+    compose_args.extend(["up", "-d", "--remove-orphans"]);
+    let (ok, err_tail) = run_streaming("docker", &compose_args, Some(&target_dir), &mut on_log).await;
+    if !ok {
+        return Err(LocalError::Command(err_tail));
+    }
+
+    let _ = docker_cmd();
 
     on_progress("ready", 100, "本机服务已启动！请打开网页完成扫码登录");
     Ok(DeployResult {
@@ -306,43 +504,85 @@ where
 
 pub async fn poll_local_init_once(install_dir: &str) -> Result<InitWatchStatus, LocalError> {
     let dir = Path::new(install_dir);
-    let sync_file = dir.join("data/app/sync_state.json");
-    if sync_file.is_file() && sync_file.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+
+    let (synced, _, _) = run_capture_timeout(
+        "docker",
+        &["exec", "chime-gateway", "test", "-s", "/app_data/sync_state.json"],
+        Some(dir),
+        10,
+    )
+    .await;
+    if synced {
         return Ok(InitWatchStatus {
             ready: true,
             attempts: 1,
             message: "初始化同步已完成".into(),
         });
     }
-    let compose_file = if cfg!(target_os = "macos") && dir.join("docker-compose.mac.yml").is_file() {
-        "docker-compose.mac.yml"
-    } else {
-        "docker-compose.yml"
-    };
-    let (ok, _, _) = run_capture(
+
+    let (db_ok, db_out, _) = run_capture_timeout(
+        "docker",
+        &[
+            "exec",
+            "chime-runtime",
+            "sh",
+            "-c",
+            "find /config -maxdepth 6 -type f -path '*/db_storage/message/message_0.db' -size +4095c 2>/dev/null | head -n 1",
+        ],
+        Some(dir),
+        10,
+    )
+    .await;
+    if !db_ok || db_out.trim().is_empty() {
+        return Ok(InitWatchStatus {
+            ready: false,
+            attempts: 1,
+            message: "等待客户端扫码并进入主界面...".into(),
+        });
+    }
+
+    let compose_file = select_local_compose_file(dir);
+    let (ok, out, err) = run_capture_timeout(
         "docker",
         &["compose", "-f", compose_file, "--profile", "tools", "run", "--rm", "chime-init"],
         Some(dir),
+        45,
     )
     .await;
     if ok {
-        let _ = run_capture("docker", &["compose", "-f", compose_file, "restart", "chime-gateway"], Some(dir)).await;
+        let _ = run_capture_timeout(
+            "docker",
+            &["compose", "-f", compose_file, "restart", "chime-gateway"],
+            Some(dir),
+            20,
+        )
+        .await;
         return Ok(InitWatchStatus {
             ready: true,
             attempts: 1,
             message: "离线初始化已完成！请刷新网页开始使用".into(),
         });
     }
+
+    let msg = err
+        .lines()
+        .chain(out.lines())
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(redact_sensitive_line)
+        .unwrap_or_else(|| "检测到已登录，正在等待主消息库落盘...".to_string());
     Ok(InitWatchStatus {
         ready: false,
         attempts: 1,
-        message: "等待客户端扫码并进入主界面...".into(),
+        message: msg,
     })
 }
 
 pub async fn local_doctor(install_dir: &str) -> Result<DoctorReport, LocalError> {
     let dir = Path::new(install_dir);
-    let (_, ps_out, ps_err) = run_capture("docker", &["compose", "ps"], Some(dir)).await;
+    let compose_file = select_local_compose_file(dir);
+    let (_, ps_out, ps_err) =
+        run_capture_timeout("docker", &["compose", "-f", compose_file, "ps"], Some(dir), 15).await;
     let combined = format!("{ps_out}\n{ps_err}");
     Ok(DoctorReport {
         install_dir: install_dir.to_string(),
@@ -351,4 +591,43 @@ pub async fn local_doctor(install_dir: &str) -> Result<DoctorReport, LocalError>
         doctor_output: "本机容器状态已采集".into(),
         raw_redacted: combined,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_generate_windows_local_compose() {
+        let sample = r#"services:
+  chime-runtime:
+    volumes:
+      - ./data/runtime:/config
+  chime-gateway:
+    volumes:
+      - ./data/runtime:/runtime_data:rw
+      - ./data/app:/app_data:rw
+      - /etc/machine-id:/etc/host-machine-id:ro
+  chime-init:
+    volumes:
+      - ./data/runtime:/runtime_data:ro
+      - ./data/app:/app_data:rw
+volumes:
+  chime-uploads:
+"#;
+        let out = generate_windows_local_compose(sample);
+        assert!(out.contains("chime-runtime-data:/config"));
+        assert!(out.contains("chime-app-data:/app_data:rw"));
+        assert!(out.contains("./.machine-id:/etc/host-machine-id:ro"));
+        assert!(!out.contains("/etc/machine-id"));
+        assert!(out.contains("\n  chime-runtime-data:\n  chime-app-data:"));
+    }
+
+    #[test]
+    fn test_select_local_compose_file_fallback() {
+        let dir = std::env::temp_dir().join(format!("chime_sel_cmp_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert_eq!(select_local_compose_file(&dir), "docker-compose.yml");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

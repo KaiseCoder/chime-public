@@ -18,7 +18,13 @@
     DeployResult,
     ProbeReport,
   } from './lib/types';
-  import { normalizePublicUrl, validateFilesArch, validatePassword, validateUrlForMode } from './lib/validate';
+  import {
+    normalizePublicUrl,
+    validateFilesArch,
+    validateLanBindIp,
+    validatePassword,
+    validateUrlForMode,
+  } from './lib/validate';
 
   let mode = $state<AppMode>('deploy');
   let currentStep = $state(1);
@@ -76,8 +82,15 @@
         config.proxyMode = 'local_reverse_proxy';
       }
       if (report.isMacos || report.isWindows) {
-        config.proxyMode = 'lan_direct';
-        config.lanBindIp = '127.0.0.1';
+        if (report.lanIps.length > 0) {
+          config.proxyMode = 'lan_direct';
+          config.lanBindIp = report.lanIps[0];
+          config.publicUrl = `http://${report.lanIps[0]}:${config.bindPort}`;
+        } else {
+          config.proxyMode = 'local_reverse_proxy';
+          config.lanBindIp = '';
+          config.publicUrl = `http://127.0.0.1:${config.bindPort}`;
+        }
       }
       currentStep = 2;
       if (maxVisitedStep < 2) maxVisitedStep = 2;
@@ -89,7 +102,13 @@
   }
 
   let canGoNext = $derived.by(() => {
-    if (currentStep === 2) return probe !== null;
+    if (currentStep === 2) {
+      if (!probe) return false;
+      if (config.target.kind === 'local_docker' && (!probe.dockerRunning || !probe.composeV2)) {
+        return false;
+      }
+      return true;
+    }
     if (currentStep === 3) {
       if (!probe || !bundle || !deb) return false;
       return validateFilesArch(probe.arch, bundle, deb) === null;
@@ -97,7 +116,8 @@
     if (currentStep === 4) {
       return (
         validatePassword(config.webPassword) === null &&
-        validateUrlForMode(config.publicUrl, config.proxyMode, config.lanBindIp) === null
+        validateUrlForMode(config.publicUrl, config.proxyMode, config.lanBindIp, config.bindPort) === null &&
+        validateLanBindIp(config.proxyMode, config.lanBindIp) === null
       );
     }
     return false;

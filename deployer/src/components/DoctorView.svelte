@@ -40,22 +40,47 @@
 </div>
 
 <div class="card">
+  <div class="field" style="margin-bottom: 12px;">
+    <label>诊断目标</label>
+    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+      <button
+        type="button"
+        class="btn btn-sm {target.kind === 'remote_ssh' ? 'btn-primary' : 'btn-secondary'}"
+        onclick={() => (target.kind = 'remote_ssh')}
+      >
+        远程服务器 / NAS（SSH）
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm {target.kind === 'local_docker' ? 'btn-primary' : 'btn-secondary'}"
+        onclick={() => (target.kind = 'local_docker')}
+      >
+        当前本机（Docker）
+      </button>
+    </div>
+  </div>
   <div class="field-grid">
-    <div class="field">
-      <label for="doc-host">服务器 IP（远程 SSH）</label>
-      <input id="doc-host" class="input" value={target.ssh?.host ?? ''} oninput={(e) => { if (target.ssh) target.ssh.host = e.currentTarget.value; }} placeholder="123.45.67.89" />
-    </div>
-    <div class="field">
+    {#if target.kind === 'remote_ssh'}
+      <div class="field">
+        <label for="doc-host">服务器 IP（远程 SSH）</label>
+        <input id="doc-host" class="input" value={target.ssh?.host ?? ''} oninput={(e) => { if (target.ssh) target.ssh.host = e.currentTarget.value; }} placeholder="123.45.67.89" />
+      </div>
+      <div class="field">
+        <label for="doc-port">SSH 端口</label>
+        <input id="doc-port" class="input" type="number" min="1" max="65535" value={target.ssh?.port ?? 22} oninput={(e) => { if (target.ssh) target.ssh.port = Number(e.currentTarget.value) || 22; }} />
+      </div>
+      <div class="field">
+        <label for="doc-user">SSH 用户名</label>
+        <input id="doc-user" class="input" value={target.ssh?.username ?? 'root'} oninput={(e) => { if (target.ssh) target.ssh.username = e.currentTarget.value; }} />
+      </div>
+      <div class="field">
+        <label for="doc-pass">SSH 密码</label>
+        <input id="doc-pass" class="input" type="password" value={target.ssh?.password ?? ''} oninput={(e) => { if (target.ssh) target.ssh.password = e.currentTarget.value; }} />
+      </div>
+    {/if}
+    <div class="field {target.kind === 'local_docker' ? 'full' : ''}">
       <label for="doc-dir">Chime 安装目录</label>
-      <input id="doc-dir" class="input mono" bind:value={installDir} placeholder="/opt/chime/Chime-2.7.0" />
-    </div>
-    <div class="field">
-      <label for="doc-user">SSH 用户名</label>
-      <input id="doc-user" class="input" value={target.ssh?.username ?? 'root'} oninput={(e) => { if (target.ssh) target.ssh.username = e.currentTarget.value; }} />
-    </div>
-    <div class="field">
-      <label for="doc-pass">SSH 密码</label>
-      <input id="doc-pass" class="input" type="password" value={target.ssh?.password ?? ''} oninput={(e) => { if (target.ssh) target.ssh.password = e.currentTarget.value; }} />
+      <input id="doc-dir" class="input mono" bind:value={installDir} placeholder={target.kind === 'local_docker' ? '例如 C:\\Users\\你的用户名\\Chime\\Chime-2.7.0' : '/opt/chime/Chime-2.7.0'} />
     </div>
   </div>
   <div style="margin-top: 14px; display: flex; justify-content: flex-end;">

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { openExternalUrl, pollInitOnce } from '../lib/bridge';
+  import { createInitPoller, type InitPoller } from '../lib/initPoller';
   import { buildProxyGuides } from '../lib/proxyGuides';
   import type { DeployLogEvent, DeployProgressEvent, DeployResult, DeployTarget, InitWatchStatus } from '../lib/types';
 
@@ -17,9 +18,7 @@
 
   let showLogs = $state(false);
   let initStatus = $state<InitWatchStatus | null>(null);
-  let watchingInit = $state(false);
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
-  let attempts = 0;
+  let activePoller: InitPoller | null = null;
 
   let guides = $derived(
     result
@@ -33,41 +32,37 @@
       : [],
   );
 
-  function startInitWatch() {
-    if (!result || watchingInit || initStatus?.ready) return;
-    watchingInit = true;
-    attempts = 0;
-    const tick = async () => {
-      if (!result) return;
-      attempts += 1;
-      try {
-        const st = await pollInitOnce(target, result.installDir, attempts);
+  $effect(() => {
+    const ok = Boolean(result?.success);
+    const installDir = result?.installDir ?? '';
+    if (!ok || !installDir) {
+      activePoller = null;
+      return;
+    }
+
+    initStatus = null;
+    const poller = createInitPoller({
+      intervalMs: 6000,
+      maxAttempts: 300,
+      poll: (attempt) => pollInitOnce(target, installDir, attempt),
+      onUpdate: (st) => {
         initStatus = st;
-        if (st.ready) {
-          stopInitWatch();
-        }
-      } catch (e) {
-        initStatus = { ready: false, attempts, message: String(e) };
+      },
+    });
+    activePoller = poller;
+    poller.start();
+
+    return () => {
+      poller.stop();
+      if (activePoller === poller) {
+        activePoller = null;
       }
     };
-    void tick();
-    pollTimer = setInterval(tick, 4000);
-  }
-
-  function stopInitWatch() {
-    watchingInit = false;
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
-  }
-
-  $effect(() => {
-    if (result && result.success && !initStatus?.ready && !watchingInit) {
-      startInitWatch();
-    }
-    return () => stopInitWatch();
   });
+
+  function checkInitNow() {
+    activePoller?.triggerNow();
+  }
 
   async function openBrowser() {
     if (!result) return;
@@ -142,8 +137,15 @@
         </div>
       {:else}
         <div class="alert alert-info">
-          {initStatus ? initStatus.message : '请点击上方按钮打开网页，进入「桌面与扫码」完成手机扫码并进入主界面，助手会自动完成后续同步。'}
-          <div class="hint" style="margin-top: 4px;">已自动检测次数：{initStatus?.attempts ?? 0}</div>
+          <div>
+            {initStatus ? initStatus.message : '请点击上方按钮打开网页，进入「桌面与扫码」完成手机扫码并进入主界面，助手每 6 秒自动检测一次并在就绪后完成离线初始化。'}
+          </div>
+          <div style="margin-top: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <span class="hint">已自动检测次数：{initStatus?.attempts ?? 0}</span>
+            <button type="button" class="btn btn-secondary btn-sm" onclick={checkInitNow}>
+              立即检测一次
+            </button>
+          </div>
         </div>
       {/if}
     </div>

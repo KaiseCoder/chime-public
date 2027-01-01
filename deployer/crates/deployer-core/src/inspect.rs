@@ -109,6 +109,15 @@ pub fn inspect_bundle(path: &Path) -> Result<BundleInspection, InspectError> {
             is_upgrade = true;
         } else if base == "install.sh" {
             has_install_sh = true;
+            if arch == "unknown" {
+                let mut text = String::new();
+                let _ = entry.take(8192).read_to_string(&mut text);
+                if text.contains("linux/arm64") {
+                    arch = "arm64".to_string();
+                } else if text.contains("linux/amd64") {
+                    arch = "amd64".to_string();
+                }
+            }
         } else if base == "caddy-image.txt" || base == "chime-caddy.tar" {
             has_caddy = true;
         } else if base == "docker-compose.mac.yml" {
@@ -118,14 +127,6 @@ pub fn inspect_bundle(path: &Path) -> Result<BundleInspection, InspectError> {
             let _ = entry.take(256).read_to_string(&mut text);
             if let Some(v) = infer_version_from_text(&text) {
                 version = v;
-            }
-        } else if base == "install.sh" && arch == "unknown" {
-            let mut text = String::new();
-            let _ = entry.take(8192).read_to_string(&mut text);
-            if text.contains("linux/arm64") {
-                arch = "arm64".to_string();
-            } else if text.contains("linux/amd64") {
-                arch = "amd64".to_string();
             }
         }
 
