@@ -36,7 +36,7 @@ pub fn build_local_path_env() -> String {
     if cfg!(target_os = "macos") {
         let home = std::env::var("HOME").unwrap_or_default();
         let extra = format!(
-            "/opt/homebrew/bin:/usr/local/bin:/Applications/OrbStack.app/Contents/MacOS/xbin:{home}/.orbstack/bin"
+            "/opt/homebrew/bin:/usr/local/bin:/Applications/Docker.app/Contents/Resources/bin:{home}/.docker/bin:/Applications/OrbStack.app/Contents/MacOS/xbin:{home}/.orbstack/bin"
         );
         if base.is_empty() {
             extra
@@ -67,11 +67,49 @@ fn apply_no_window(cmd: &mut Command) {
     }
 }
 
-fn docker_cmd() -> Command {
-    let mut cmd = Command::new("docker");
-    cmd.env("PATH", build_local_path_env());
-    apply_no_window(&mut cmd);
-    cmd
+fn set_private_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+pub fn update_env_gateway_image(env_content: &str, new_image: &str) -> String {
+    let mut found = false;
+    let mut lines: Vec<String> = env_content
+        .lines()
+        .map(|line| {
+            if line.starts_with("CHIME_GATEWAY_IMAGE=") {
+                found = true;
+                format!("CHIME_GATEWAY_IMAGE={new_image}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(format!("CHIME_GATEWAY_IMAGE={new_image}"));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 async fn run_capture_timeout(
@@ -222,8 +260,14 @@ pub fn generate_windows_local_compose(base_compose_yml: &str) -> String {
 }
 
 pub fn select_local_compose_file(dir: &Path) -> &'static str {
-    if cfg!(target_os = "macos") && dir.join("docker-compose.mac.yml").is_file() {
-        "docker-compose.mac.yml"
+    if cfg!(target_os = "macos") {
+        if dir.join("docker-compose.mac.yml").is_file() {
+            "docker-compose.mac.yml"
+        } else if dir.join("docker-compose.local.yml").is_file() {
+            "docker-compose.local.yml"
+        } else {
+            "docker-compose.yml"
+        }
     } else if cfg!(target_os = "windows") && dir.join("docker-compose.local.yml").is_file() {
         "docker-compose.local.yml"
     } else {
@@ -426,7 +470,10 @@ where
     on_progress("config", 78, "正在写入配置文件...");
     ensure_local_machine_id(&target_dir)?;
 
-    if cfg!(target_os = "windows") && target_dir.join("docker-compose.yml").is_file() {
+    let needs_local_compose = (cfg!(target_os = "windows")
+        || (cfg!(target_os = "macos") && !target_dir.join("docker-compose.mac.yml").is_file()))
+        && target_dir.join("docker-compose.yml").is_file();
+    if needs_local_compose {
         let base_yml = std::fs::read_to_string(target_dir.join("docker-compose.yml"))?;
         let local_yml = generate_windows_local_compose(&base_yml);
         std::fs::write(target_dir.join("docker-compose.local.yml"), local_yml)?;
@@ -444,7 +491,9 @@ where
         "caddy:2.10.2-alpine",
         config.bind_port,
     );
-    std::fs::write(target_dir.join(".env"), env_content)?;
+    let env_path = target_dir.join(".env");
+    std::fs::write(&env_path, env_content)?;
+    set_private_file_permissions(&env_path);
 
     let compose_file = select_local_compose_file(&target_dir);
     let skip_override = compose_file == "docker-compose.mac.yml"
@@ -484,8 +533,6 @@ where
     if !ok {
         return Err(LocalError::Command(err_tail));
     }
-
-    let _ = docker_cmd();
 
     on_progress("ready", 100, "本机服务已启动！请打开网页完成扫码登录");
     Ok(DeployResult {
@@ -578,6 +625,89 @@ pub async fn poll_local_init_once(install_dir: &str) -> Result<InitWatchStatus, 
     })
 }
 
+pub async fn upgrade_local<P, L>(
+    install_dir: &str,
+    upgrade_bundle_path: &str,
+    mut on_progress: P,
+    mut on_log: L,
+) -> Result<String, LocalError>
+where
+    P: FnMut(&str, u8, &str) + Send,
+    L: FnMut(&str, &str) + Send,
+{
+    let dir = Path::new(install_dir.trim());
+    let env_path = dir.join(".env");
+    if !dir.is_dir() || !env_path.is_file() {
+        return Err(LocalError::Invalid("原 Chime 安装目录无效（未找到 .env 文件）".into()));
+    }
+    let bundle_path = PathBuf::from(upgrade_bundle_path);
+    if !bundle_path.is_file() {
+        return Err(LocalError::Invalid("升级压缩包不存在".into()));
+    }
+
+    on_progress("extract", 15, "正在解压本机升级包...");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(1);
+    let tmp_dir = std::env::temp_dir().join(format!("chime_local_upg_{}_{}", std::process::id(), stamp));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let _guard = TempDirGuard(tmp_dir.clone());
+
+    let bundle_for_unpack = bundle_path.clone();
+    let tmp_for_unpack = tmp_dir.clone();
+    let pkg_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf, LocalError> {
+        let file = File::open(&bundle_for_unpack)?;
+        let gz = GzDecoder::new(BufReader::with_capacity(1024 * 1024, file));
+        let mut archive = Archive::new(gz);
+        archive.unpack(&tmp_for_unpack)?;
+        resolve_unpacked_target_dir(&tmp_for_unpack)
+    })
+    .await
+    .map_err(|e| LocalError::Command(format!("解压线程异常：{e}")))??;
+
+    let new_img = std::fs::read_to_string(pkg_dir.join("gateway-image.txt"))?
+        .trim()
+        .to_string();
+    if new_img.is_empty() {
+        return Err(LocalError::Invalid("升级包 gateway-image.txt 为空".into()));
+    }
+    let gw_tar = pkg_dir.join("images/chime-gateway.tar");
+    if !gw_tar.is_file() {
+        return Err(LocalError::Invalid("升级包缺少 images/chime-gateway.tar".into()));
+    }
+
+    on_progress("images", 45, &format!("正在导入新版网关镜像 {new_img}..."));
+    let tar_arg = gw_tar.to_string_lossy().to_string();
+    let (ok, err_tail) = run_streaming("docker", &["load", "-i", &tar_arg], Some(dir), &mut on_log).await;
+    if !ok {
+        return Err(LocalError::Command(format!("导入新版网关镜像失败：{err_tail}")));
+    }
+
+    on_progress("config", 70, "正在更新本地配置版本...");
+    let old_env = std::fs::read_to_string(&env_path)?;
+    let new_env = update_env_gateway_image(&old_env, &new_img);
+    std::fs::write(&env_path, new_env)?;
+    set_private_file_permissions(&env_path);
+
+    let compose_file = select_local_compose_file(dir);
+    let mut compose_args = vec!["compose", "-f", compose_file];
+    if compose_file != "docker-compose.mac.yml" && dir.join("docker-compose.override.yml").is_file() {
+        compose_args.push("-f");
+        compose_args.push("docker-compose.override.yml");
+    }
+    compose_args.extend(["up", "-d", "--no-deps", "--force-recreate", "chime-gateway"]);
+
+    on_progress("restart", 85, "正在平滑重启 chime-gateway...");
+    let (ok, err_tail) = run_streaming("docker", &compose_args, Some(dir), &mut on_log).await;
+    if !ok {
+        return Err(LocalError::Command(format!("重启网关失败：{err_tail}")));
+    }
+
+    on_progress("upgrade_done", 100, "本机升级完成！");
+    Ok(format!("本机升级完成，当前网关镜像：{new_img}"))
+}
+
 pub async fn local_doctor(install_dir: &str) -> Result<DoctorReport, LocalError> {
     let dir = Path::new(install_dir);
     let compose_file = select_local_compose_file(dir);
@@ -629,5 +759,15 @@ volumes:
         let _ = std::fs::create_dir_all(&dir);
         assert_eq!(select_local_compose_file(&dir), "docker-compose.yml");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_update_env_gateway_image() {
+        let replaced = update_env_gateway_image("WEB_PORT=6088\nCHIME_GATEWAY_IMAGE=chime-gateway:2.6.0\n", "chime-gateway:2.7.0");
+        assert!(replaced.contains("CHIME_GATEWAY_IMAGE=chime-gateway:2.7.0\n"));
+        assert!(!replaced.contains("chime-gateway:2.6.0"));
+
+        let appended = update_env_gateway_image("WEB_PORT=6088\n", "chime-gateway:2.7.0");
+        assert!(appended.contains("CHIME_GATEWAY_IMAGE=chime-gateway:2.7.0\n"));
     }
 }

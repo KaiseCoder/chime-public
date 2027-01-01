@@ -1,5 +1,5 @@
 use crate::inspect::inspect_bundle;
-use crate::local_transport::{deploy_local, local_doctor, poll_local_init_once, probe_local};
+use crate::local_transport::{deploy_local, local_doctor, poll_local_init_once, probe_local, upgrade_local};
 use crate::model::{
     BundleKind, DeployConfig, DeployResult, DeployTarget, DoctorReport, InitWatchStatus,
     ProbeReport, ProxyMode, TargetKind,
@@ -352,9 +352,9 @@ where
     let _info = inspect_bundle(bundle_path).map_err(|e| EngineError::Validation(e.to_string()))?;
 
     match target.kind {
-        TargetKind::LocalDocker => Err(EngineError::Local(
-            "本机 Docker 升级请在终端进入安装目录执行 bash chime.sh upgrade 或 bash chime-mac.sh upgrade".into(),
-        )),
+        TargetKind::LocalDocker => upgrade_local(install_dir, upgrade_bundle_path, on_progress, on_log)
+            .await
+            .map_err(|e| EngineError::Local(e.to_string())),
         TargetKind::RemoteSsh => {
             let dir = validate_install_dir(install_dir)
                 .map_err(|e| EngineError::Validation(e.to_string()))?;
