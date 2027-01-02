@@ -88,6 +88,14 @@
     >
       <span>一键诊断与状态</span>
     </button>
+    <button
+      type="button"
+      class="tool-btn"
+      class:active={mode === 'uninstall'}
+      onclick={() => onSelectMode('uninstall')}
+    >
+      <span>一键卸载与清理</span>
+    </button>
   </div>
 
   <div class="rail-foot">

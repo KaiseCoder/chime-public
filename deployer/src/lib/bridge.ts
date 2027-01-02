@@ -10,6 +10,7 @@ import type {
   InitWatchStatus,
   NetCheckResult,
   ProbeReport,
+  UninstallOptions,
 } from './types';
 import { isSafeHttpUrl } from './validate';
 
@@ -29,6 +30,19 @@ export async function pickLocalFile(title: string, filters: { name: string; exte
     multiple: false,
     directory: false,
     filters,
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickLocalDirectory(title: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return '/Users/demo/Chime/Chime-2.7.0';
+  }
+  const { open } = await import('@tauri-apps/plugin-dialog');
+  const selected = await open({
+    title,
+    multiple: false,
+    directory: true,
   });
   return typeof selected === 'string' ? selected : null;
 }
@@ -209,6 +223,32 @@ export async function startUpgrade(
   const unlistenL = await listen<DeployLogEvent>('deploy-log', (e) => onLog(e.payload));
   try {
     return await invoke<string>('start_upgrade_cmd', { target, installDir, bundlePath });
+  } finally {
+    unlistenP();
+    unlistenL();
+  }
+}
+
+export async function startUninstall(
+  target: DeployTarget,
+  installDir: string,
+  options: UninstallOptions,
+  onProgress: (ev: DeployProgressEvent) => void,
+  onLog: (ev: DeployLogEvent) => void,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    onProgress({ stage: 'stop', percent: 35, message: '预览模式：停止并移除容器...' });
+    onLog({ stream: 'stdout', line: 'chime-gateway / chime-runtime removed (preview)' });
+    await new Promise((r) => setTimeout(r, 350));
+    onProgress({ stage: 'uninstall_done', percent: 100, message: '预览模式：卸载与清理完成' });
+    return '预览模式：已完成卸载与清理';
+  }
+  const { invoke } = await import('@tauri-apps/api/core');
+  const { listen } = await import('@tauri-apps/api/event');
+  const unlistenP = await listen<DeployProgressEvent>('deploy-progress', (e) => onProgress(e.payload));
+  const unlistenL = await listen<DeployLogEvent>('deploy-log', (e) => onLog(e.payload));
+  try {
+    return await invoke<string>('start_uninstall_cmd', { target, installDir, options });
   } finally {
     unlistenP();
     unlistenL();

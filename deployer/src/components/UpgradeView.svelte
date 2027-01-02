@@ -1,14 +1,26 @@
 <script lang="ts">
-  import { inspectBundleFile, pickLocalFile, startUpgrade } from '../lib/bridge';
+  import { inspectBundleFile, pickLocalDirectory, pickLocalFile, startUpgrade } from '../lib/bridge';
   import type { BundleInspection, DeployLogEvent, DeployProgressEvent, DeployTarget } from '../lib/types';
 
   interface Props {
     target: DeployTarget;
+    defaultInstallDir?: string;
   }
 
-  let { target = $bindable() }: Props = $props();
+  let { target = $bindable(), defaultInstallDir = '' }: Props = $props();
 
-  let installDir = $state('/opt/chime/Chime-2.6.0');
+  let installDir = $state(defaultInstallDir || '/opt/chime/Chime-2.7.0');
+
+  $effect(() => {
+    if (defaultInstallDir && (installDir === '/opt/chime/Chime-2.7.0' || !installDir)) {
+      installDir = defaultInstallDir;
+    }
+  });
+
+  async function browseDir() {
+    const picked = await pickLocalDirectory('选择原 Chime 安装目录');
+    if (picked) installDir = picked;
+  }
   let bundle = $state<BundleInspection | null>(null);
   let upgrading = $state(false);
   let progress = $state<DeployProgressEvent>({ stage: 'idle', percent: 0, message: '等待开始升级' });
@@ -97,7 +109,12 @@
     {/if}
     <div class="field {target.kind === 'local_docker' ? 'full' : ''}">
       <label for="upg-dir">原 Chime 安装目录</label>
-      <input id="upg-dir" class="input mono" bind:value={installDir} placeholder={target.kind === 'local_docker' ? '例如 C:\\Users\\你的用户名\\Chime\\Chime-2.7.0' : '/opt/chime/Chime-2.7.0'} />
+      <div style="display: flex; gap: 8px;">
+        <input id="upg-dir" class="input mono" bind:value={installDir} placeholder={target.kind === 'local_docker' ? '例如 C:\\Users\\你的用户名\\Chime\\Chime-2.7.0' : '/opt/chime/Chime-2.7.0'} />
+        {#if target.kind === 'local_docker'}
+          <button type="button" class="btn btn-secondary" onclick={browseDir}>浏览目录...</button>
+        {/if}
+      </div>
     </div>
   </div>
 </div>

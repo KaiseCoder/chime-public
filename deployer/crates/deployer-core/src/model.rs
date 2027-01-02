@@ -238,3 +238,14 @@ pub struct DoctorReport {
     pub doctor_output: String,
     pub raw_redacted: String,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallOptions {
+    #[serde(default)]
+    pub purge_data: bool,
+    #[serde(default)]
+    pub remove_images: bool,
+    #[serde(default)]
+    pub remove_dir: bool,
+}

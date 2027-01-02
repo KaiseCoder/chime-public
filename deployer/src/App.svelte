@@ -6,6 +6,7 @@
   import StepRail from './components/StepRail.svelte';
   import StepTarget from './components/StepTarget.svelte';
   import DoctorView from './components/DoctorView.svelte';
+  import UninstallView from './components/UninstallView.svelte';
   import UpgradeView from './components/UpgradeView.svelte';
   import { isTauriRuntime, probeTarget, startDeploy } from './lib/bridge';
   import type {
@@ -177,9 +178,11 @@
     <div class="workspace-scroll">
       <div class="workspace-inner">
         {#if mode === 'upgrade'}
-          <UpgradeView bind:target={config.target} />
+          <UpgradeView bind:target={config.target} defaultInstallDir={deployResult?.installDir ?? probe?.existingInstallDirs[0] ?? ''} />
         {:else if mode === 'doctor'}
-          <DoctorView bind:target={config.target} />
+          <DoctorView bind:target={config.target} defaultInstallDir={deployResult?.installDir ?? probe?.existingInstallDirs[0] ?? ''} />
+        {:else if mode === 'uninstall'}
+          <UninstallView bind:target={config.target} defaultInstallDir={deployResult?.installDir ?? probe?.existingInstallDirs[0] ?? ''} />
         {:else if currentStep === 1}
           <StepTarget
             bind:target={config.target}

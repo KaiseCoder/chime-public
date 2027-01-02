@@ -1,10 +1,11 @@
 use deployer_core::{
-    engine::{poll_init_once, probe_target, run_deploy, run_doctor, run_upgrade},
+    engine::{poll_init_once, probe_target, run_deploy, run_doctor, run_uninstall, run_upgrade},
     inspect::{inspect_bundle, inspect_deb},
     netcheck::check_domain_reachability,
     validate::validate_arch_match,
     BundleInspection, DebInspection, DeployConfig, DeployLogEvent, DeployProgressEvent,
     DeployResult, DeployTarget, DoctorReport, InitWatchStatus, NetCheckResult, ProbeReport,
+    UninstallOptions,
 };
 use std::path::Path;
 use tauri::{AppHandle, Emitter};
@@ -121,6 +122,43 @@ async fn start_upgrade_cmd(
 }
 
 #[tauri::command]
+async fn start_uninstall_cmd(
+    app: AppHandle,
+    target: DeployTarget,
+    install_dir: String,
+    options: UninstallOptions,
+) -> Result<String, String> {
+    let app_p = app.clone();
+    let app_l = app.clone();
+    run_uninstall(
+        &target,
+        &install_dir,
+        &options,
+        move |stage, percent, message| {
+            let _ = app_p.emit(
+                "deploy-progress",
+                DeployProgressEvent {
+                    stage: stage.to_string(),
+                    percent,
+                    message: message.to_string(),
+                },
+            );
+        },
+        move |stream, line| {
+            let _ = app_l.emit(
+                "deploy-log",
+                DeployLogEvent {
+                    stream: stream.to_string(),
+                    line: line.to_string(),
+                },
+            );
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn run_doctor_cmd(target: DeployTarget, install_dir: String) -> Result<DoctorReport, String> {
     run_doctor(&target, &install_dir)
         .await
@@ -141,6 +179,7 @@ pub fn run() {
             start_deploy_cmd,
             poll_init_once_cmd,
             start_upgrade_cmd,
+            start_uninstall_cmd,
             run_doctor_cmd,
         ])
         .run(tauri::generate_context!())

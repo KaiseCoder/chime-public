@@ -1,14 +1,26 @@
 <script lang="ts">
-  import { runDoctor } from '../lib/bridge';
+  import { pickLocalDirectory, runDoctor } from '../lib/bridge';
   import type { DeployTarget, DoctorReport } from '../lib/types';
 
   interface Props {
     target: DeployTarget;
+    defaultInstallDir?: string;
   }
 
-  let { target = $bindable() }: Props = $props();
+  let { target = $bindable(), defaultInstallDir = '' }: Props = $props();
 
-  let installDir = $state('/opt/chime/Chime-2.7.0');
+  let installDir = $state(defaultInstallDir || '/opt/chime/Chime-2.7.0');
+
+  $effect(() => {
+    if (defaultInstallDir && (installDir === '/opt/chime/Chime-2.7.0' || !installDir)) {
+      installDir = defaultInstallDir;
+    }
+  });
+
+  async function browseDir() {
+    const picked = await pickLocalDirectory('选择 Chime 安装目录');
+    if (picked) installDir = picked;
+  }
   let loading = $state(false);
   let report = $state<DoctorReport | null>(null);
   let err = $state<string | null>(null);
@@ -80,7 +92,12 @@
     {/if}
     <div class="field {target.kind === 'local_docker' ? 'full' : ''}">
       <label for="doc-dir">Chime 安装目录</label>
-      <input id="doc-dir" class="input mono" bind:value={installDir} placeholder={target.kind === 'local_docker' ? '例如 C:\\Users\\你的用户名\\Chime\\Chime-2.7.0' : '/opt/chime/Chime-2.7.0'} />
+      <div style="display: flex; gap: 8px;">
+        <input id="doc-dir" class="input mono" bind:value={installDir} placeholder={target.kind === 'local_docker' ? '例如 C:\\Users\\你的用户名\\Chime\\Chime-2.7.0' : '/opt/chime/Chime-2.7.0'} />
+        {#if target.kind === 'local_docker'}
+          <button type="button" class="btn btn-secondary" onclick={browseDir}>浏览目录...</button>
+        {/if}
+      </div>
     </div>
   </div>
   <div style="margin-top: 14px; display: flex; justify-content: flex-end;">

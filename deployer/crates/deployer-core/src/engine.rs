@@ -1,13 +1,16 @@
 use crate::inspect::inspect_bundle;
-use crate::local_transport::{deploy_local, local_doctor, poll_local_init_once, probe_local, upgrade_local};
+use crate::local_transport::{
+    deploy_local, local_doctor, poll_local_init_once, probe_local, uninstall_local, upgrade_local,
+};
 use crate::model::{
     BundleKind, DeployConfig, DeployResult, DeployTarget, DoctorReport, InitWatchStatus,
-    ProbeReport, ProxyMode, TargetKind,
+    ProbeReport, ProxyMode, TargetKind, UninstallOptions,
 };
 use crate::scripts::{
     build_remote_deploy_script, build_remote_doctor_script, build_remote_init_check_script,
-    build_remote_probe_script, build_remote_upgrade_script, generate_cookie_secret_hex,
-    parse_probe_output, render_caddyfile, render_env_file, render_override_yml,
+    build_remote_probe_script, build_remote_uninstall_script, build_remote_upgrade_script,
+    generate_cookie_secret_hex, parse_probe_output, render_caddyfile, render_env_file,
+    render_override_yml,
 };
 use crate::ssh_transport::SshClient;
 use crate::validate::{
@@ -397,6 +400,56 @@ where
                 return Err(EngineError::Ssh(format!("升级失败（exit {exit_code}）")));
             }
             Ok("升级完成！服务已平滑重启".into())
+        }
+    }
+}
+
+pub async fn run_uninstall<P, L>(
+    target: &DeployTarget,
+    install_dir: &str,
+    opts: &UninstallOptions,
+    mut on_progress: P,
+    mut on_log: L,
+) -> Result<String, EngineError>
+where
+    P: FnMut(&str, u8, &str) + Send,
+    L: FnMut(&str, &str) + Send,
+{
+    match target.kind {
+        TargetKind::LocalDocker => uninstall_local(install_dir, opts, on_progress, on_log)
+            .await
+            .map_err(|e| EngineError::Local(e.to_string())),
+        TargetKind::RemoteSsh => {
+            let dir = validate_install_dir(install_dir)
+                .map_err(|e| EngineError::Validation(e.to_string()))?;
+            let ssh_cfg = target
+                .ssh
+                .as_ref()
+                .ok_or_else(|| EngineError::Validation("缺少 SSH 连接信息".into()))?;
+            on_progress("connect", 5, "正在连接远程服务器...");
+            let client = SshClient::connect(ssh_cfg)
+                .await
+                .map_err(|e| EngineError::Ssh(e.to_string()))?;
+
+            let script = build_remote_uninstall_script(&dir, opts);
+            let exit_code = client
+                .exec_streaming(
+                    &format!("bash -s <<'__CHIME_UNINST__'\n{script}\n__CHIME_UNINST__"),
+                    |stream, line| {
+                        if let Some((stage, pct, msg)) = parse_stage_line(line) {
+                            on_progress(&stage, pct, &msg);
+                        } else {
+                            on_log(stream, &redact_sensitive_line(line));
+                        }
+                    },
+                )
+                .await
+                .map_err(|e| EngineError::Ssh(e.to_string()))?;
+
+            if exit_code != 0 {
+                return Err(EngineError::Ssh(format!("远程卸载失败（exit {exit_code}）")));
+            }
+            Ok("远程卸载与清理完成".into())
         }
     }
 }

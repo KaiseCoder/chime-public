@@ -1,5 +1,7 @@
 use crate::engine::redact_sensitive_line;
-use crate::model::{DeployConfig, DeployResult, DoctorReport, InitWatchStatus, ProbeReport, ProxyMode};
+use crate::model::{
+    DeployConfig, DeployResult, DoctorReport, InitWatchStatus, ProbeReport, ProxyMode, UninstallOptions,
+};
 use crate::scripts::{
     generate_cookie_secret_hex, render_caddyfile, render_env_file, render_override_yml,
 };
@@ -708,6 +710,122 @@ where
     Ok(format!("本机升级完成，当前网关镜像：{new_img}"))
 }
 
+pub fn is_chime_owned_image(repo_tag: &str) -> bool {
+    let s = repo_tag.trim();
+    s.starts_with("chime-gateway:")
+        || s.starts_with("chime-runtime:")
+        || s.starts_with("chime-runtime-base:")
+}
+
+pub fn is_safe_chime_dir_for_removal(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if dir.parent().is_none() {
+        return false;
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        if Path::new(&home) == dir {
+            return false;
+        }
+    }
+    let has_marker = [
+        "docker-compose.yml",
+        "docker-compose.local.yml",
+        "docker-compose.mac.yml",
+        ".env",
+        "gateway-image.txt",
+    ]
+    .iter()
+    .any(|m| dir.join(m).is_file());
+    has_marker
+}
+
+pub async fn uninstall_local<P, L>(
+    install_dir: &str,
+    opts: &UninstallOptions,
+    mut on_progress: P,
+    mut on_log: L,
+) -> Result<String, LocalError>
+where
+    P: FnMut(&str, u8, &str) + Send,
+    L: FnMut(&str, &str) + Send,
+{
+    let dir = Path::new(install_dir.trim());
+    if !is_safe_chime_dir_for_removal(dir) {
+        return Err(LocalError::Invalid(
+            "未检测到有效的 Chime 安装目录（缺少 compose/.env/gateway-image.txt），已安全中止".into(),
+        ));
+    }
+
+    on_progress("stop", 20, "正在停止并移除本机 Chime 容器与网络...");
+    let compose_file = select_local_compose_file(dir);
+    let mut args = vec!["compose", "-f", compose_file];
+    if compose_file != "docker-compose.mac.yml" && dir.join("docker-compose.override.yml").is_file() {
+        args.push("-f");
+        args.push("docker-compose.override.yml");
+    }
+    args.push("down");
+    if opts.purge_data {
+        args.push("-v");
+    }
+    args.push("--remove-orphans");
+
+    let (ok, err_tail) = run_streaming("docker", &args, Some(dir), &mut on_log).await;
+    if !ok {
+        return Err(LocalError::Command(format!("移除容器失败：{err_tail}")));
+    }
+
+    if opts.purge_data {
+        on_progress("purge_data", 48, "正在清理本地数据目录与配置...");
+        let data_dir = dir.join("data");
+        if data_dir.exists() {
+            let _ = std::fs::remove_dir_all(&data_dir);
+        }
+        let env_file = dir.join(".env");
+        if env_file.is_file() {
+            let _ = std::fs::remove_file(&env_file);
+        }
+    }
+
+    if opts.remove_images {
+        on_progress("remove_images", 74, "正在清理 Chime 相关 Docker 镜像...");
+        let (img_ok, img_out, _) = run_capture_timeout(
+            "docker",
+            &["images", "--format", "{{.Repository}}:{{.Tag}}"],
+            Some(dir),
+            15,
+        )
+        .await;
+        if img_ok {
+            let mut removed = Vec::new();
+            for line in img_out.lines() {
+                let tag = line.trim();
+                if is_chime_owned_image(tag) && !removed.iter().any(|x| x == tag) {
+                    let _ = run_streaming("docker", &["rmi", "-f", tag], Some(dir), &mut on_log).await;
+                    removed.push(tag.to_string());
+                }
+            }
+        }
+    }
+
+    if opts.remove_dir && opts.purge_data {
+        on_progress("remove_dir", 92, "正在删除安装目录...");
+        std::fs::remove_dir_all(dir)?;
+    }
+
+    on_progress("uninstall_done", 100, "卸载与清理完成");
+    let summary = match (opts.purge_data, opts.remove_images, opts.remove_dir && opts.purge_data) {
+        (true, true, true) => "已彻底移除容器、数据卷、Chime 镜像及安装目录",
+        (true, true, false) => "已移除容器、数据卷及 Chime 镜像（安装目录已保留）",
+        (true, false, true) => "已移除容器、数据卷及安装目录（Docker 镜像已保留）",
+        (true, false, false) => "已移除容器与数据卷（Docker 镜像与安装目录已保留）",
+        (false, true, _) => "已移除容器与 Chime 镜像（本地数据与配置已保留）",
+        (false, false, _) => "已移除容器与网络（本地数据、镜像与安装目录已保留）",
+    };
+    Ok(summary.to_string())
+}
+
 pub async fn local_doctor(install_dir: &str) -> Result<DoctorReport, LocalError> {
     let dir = Path::new(install_dir);
     let compose_file = select_local_compose_file(dir);
@@ -769,5 +887,22 @@ volumes:
 
         let appended = update_env_gateway_image("WEB_PORT=6088\n", "chime-gateway:2.7.0");
         assert!(appended.contains("CHIME_GATEWAY_IMAGE=chime-gateway:2.7.0\n"));
+    }
+
+    #[test]
+    fn test_is_chime_owned_image_and_safe_dir() {
+        assert!(is_chime_owned_image("chime-gateway:2.7.0"));
+        assert!(is_chime_owned_image("chime-runtime:local"));
+        assert!(is_chime_owned_image("chime-runtime-base:2.7.0"));
+        assert!(!is_chime_owned_image("redis:6.2"));
+        assert!(!is_chime_owned_image("nginx:latest"));
+
+        let dir = std::env::temp_dir().join(format!("chime_safe_rm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_safe_chime_dir_for_removal(&dir));
+        std::fs::write(dir.join(".env"), "WEB_PORT=6088\n").unwrap();
+        assert!(is_safe_chime_dir_for_removal(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

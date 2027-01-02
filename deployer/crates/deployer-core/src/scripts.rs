@@ -1,4 +1,4 @@
-use crate::model::{DeployConfig, ProbeReport, ProxyMode};
+use crate::model::{DeployConfig, ProbeReport, ProxyMode, UninstallOptions};
 use crate::validate::{env_quote_single, extract_host_without_port, shell_quote};
 use rand::RngCore;
 
@@ -486,6 +486,72 @@ bash chime.sh doctor 2>&1 || true
     )
 }
 
+pub fn build_remote_uninstall_script(install_dir: &str, opts: &UninstallOptions) -> String {
+    let dir_q = shell_quote(install_dir);
+    let down_block = if opts.purge_data {
+        r#"docker compose down -v --remove-orphans || true
+stage "purge_data" 50 "正在清理本地数据与配置..."
+rm -rf "$TARGET_DIR/data" "$TARGET_DIR/.env""#
+    } else {
+        "docker compose down --remove-orphans || true"
+    };
+    let images_block = if opts.remove_images {
+        r#"stage "remove_images" 75 "正在清理 Chime 相关 Docker 镜像..."
+imgs="$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^(chime-gateway|chime-runtime|chime-runtime-base):' | sort -u || true)"
+if [ -n "$imgs" ]; then
+  while IFS= read -r img; do
+    [ -n "$img" ] && docker rmi -f "$img" || true
+  done <<< "$imgs"
+fi"#
+    } else {
+        ""
+    };
+    let remove_dir_block = if opts.remove_dir && opts.purge_data {
+        r#"stage "remove_dir" 90 "正在删除安装目录..."
+case "$TARGET_DIR" in
+  ""|"/"|"/opt"|"/root"|"/home"|"$HOME")
+    echo "ERROR: 拒绝删除受保护目录：$TARGET_DIR" >&2
+    exit 1
+    ;;
+esac
+slash_count="$(printf '%s' "$TARGET_DIR" | tr -cd '/' | wc -c)"
+if [ "$slash_count" -lt 2 ]; then
+  echo "ERROR: 安装目录层级过浅，已拒绝删除：$TARGET_DIR" >&2
+  exit 1
+fi
+cd /tmp
+rm -rf "$TARGET_DIR""#
+    } else {
+        ""
+    };
+
+    format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+stage() {{ printf '@@CHIME_STAGE:%s:%s:%s\n' "$1" "$2" "$3"; }}
+
+TARGET_DIR={dir_q}
+[ -d "$TARGET_DIR" ] || {{ echo "ERROR: 安装目录不存在：$TARGET_DIR" >&2; exit 1; }}
+if [ ! -f "$TARGET_DIR/docker-compose.yml" ] && [ ! -f "$TARGET_DIR/.env" ] && [ ! -f "$TARGET_DIR/gateway-image.txt" ]; then
+  echo "ERROR: $TARGET_DIR 不像有效的 Chime 安装目录，已安全中止" >&2
+  exit 1
+fi
+
+cd "$TARGET_DIR"
+stage "stop" 20 "正在停止监听与移除 Chime 容器..."
+if [ -f "$TARGET_DIR/scripts/auto-init-watcher.sh" ]; then
+  bash "$TARGET_DIR/scripts/auto-init-watcher.sh" --project-dir "$TARGET_DIR" --stop >/dev/null 2>&1 || true
+fi
+
+{down_block}
+{images_block}
+{remove_dir_block}
+
+stage "uninstall_done" 100 "卸载与清理完成"
+"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,5 +625,31 @@ mod tests {
         assert!(report.docker_running);
         assert_eq!(report.docker_networks, vec!["bridge", "proxy"]);
         assert_eq!(report.existing_install_dirs, vec!["/opt/chime/Chime-2.6.0"]);
+    }
+
+    #[test]
+    fn test_build_remote_uninstall_script() {
+        let s1 = build_remote_uninstall_script(
+            "/opt/chime/Chime-2.7.0",
+            &UninstallOptions {
+                purge_data: false,
+                remove_images: false,
+                remove_dir: false,
+            },
+        );
+        assert!(s1.contains("docker compose down --remove-orphans"));
+        assert!(!s1.contains("docker compose down -v"));
+
+        let s2 = build_remote_uninstall_script(
+            "/opt/chime/Chime-2.7.0",
+            &UninstallOptions {
+                purge_data: true,
+                remove_images: true,
+                remove_dir: true,
+            },
+        );
+        assert!(s2.contains("docker compose down -v --remove-orphans"));
+        assert!(s2.contains("chime-gateway|chime-runtime|chime-runtime-base"));
+        assert!(s2.contains("rm -rf \"$TARGET_DIR\""));
     }
 }

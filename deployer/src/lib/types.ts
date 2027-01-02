@@ -2,7 +2,7 @@ export type TargetKind = 'remote_ssh' | 'local_docker';
 export type SshAuthKind = 'password' | 'private_key';
 export type ProxyMode = 'auto_caddy' | 'local_reverse_proxy' | 'lan_direct' | 'docker_proxy_net';
 export type BundleKind = 'full' | 'upgrade';
-export type AppMode = 'deploy' | 'upgrade' | 'doctor';
+export type AppMode = 'deploy' | 'upgrade' | 'doctor' | 'uninstall';
 
 export interface SshTarget {
   host: string;
@@ -127,4 +127,10 @@ export interface DoctorReport {
   statusOutput: string;
   doctorOutput: string;
   rawRedacted: string;
+}
+
+export interface UninstallOptions {
+  purgeData: boolean;
+  removeImages: boolean;
+  removeDir: boolean;
 }
